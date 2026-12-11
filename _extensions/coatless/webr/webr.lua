@@ -1,271 +1,268 @@
-----
---- Setup variables for default initialization
+-----
+---- Setup variables for default initialization
 
--- Define a variable to check if webR is present.
+--- Define a variable to check if webR is present.
+---@type boolean
 local missingWebRCell = true
 
--- Define a variable to check if webR was initialized for the page
+--- Define a variable to check if webR was initialized for the page
+---@type boolean
 local hasDoneWebRSetup = false
 
---- Setup default initialization values
--- Default values taken from:
--- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html
+---- Setup default initialization values
+--- Default values taken from:
+--- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html
 
--- Define a base compatibile version
-local baseVersionWebR = "0.3.1"
+--- Define a base compatibile version
+---@type string
+local baseVersionWebR = "0.6.1"
 
--- Define where WebR can be found
-local baseUrl = "https://webr.r-wasm.org/v".. baseVersionWebR .."/"
+--- Define where webR can be found
+---@type string
+local baseUrl = "https://webr.r-wasm.org/"
+
+--- Define a custom location for webR, set by the `base-url` option
+---@type string|nil
+local customBaseUrl = nil
+
+--- Define where webR service workers are located
+---@type string
 local serviceWorkerUrl = ""
 
--- Define the webR communication protocol
+--- Define the webR communication protocol
+---@type string
 local channelType = "ChannelType.Automatic"
 
--- Define a variable to suppress exporting service workers if not required.
--- (e.g. skipped for PostMessage or SharedArrayBuffer)
-local hasServiceWorkerFiles = true
+--- Define a variable to suppress exporting service workers if not required.
+--- (e.g. skipped for PostMessage or SharedArrayBuffer)
+---@type boolean
+local hasServiceWorkerFiles = false
 
--- Define user directory
+--- Define user directory
+---@type string
 local homeDir = "/home/web_user"
 
--- Define whether a startup message should be displayed
+--- Define whether a startup message should be displayed
+---@type string
 local showStartUpMessage = "true"
 
--- Define whether header type messages should be displayed
+--- Define whether header type messages should be displayed
+---@type string
 local showHeaderMessage = "false"
 
--- Define a default repository URL
+--- Define a default repository URL
+---@type string
 local defaultRepoURL = "'https://repo.r-wasm.org/'"
 
--- Define possible repo URLs
+--- Define possible repo URLs
+---@type string
 local rPackageRepoURLS = defaultRepoURL
 
--- Define an empty string if no packages need to be installed.
+--- Define an empty string if no packages need to be installed.
+---@type string
 local installRPackagesList = "''"
 
--- Define whether R packages should automatically be loaded
+--- Define whether R packages should automatically be loaded
+---@type string
 local autoloadRPackages = "true"
-----
 
---- Setup variables for tracking number of code cells
+-----
+---- Types shared by the functions below
 
--- Define a counter variable
+--- Where Quarto can include text in the page
+---@alias IncludeLocation 'in-header'|'before-body'|'after-body'
+
+--- The kind of HTML element that wraps included content
+---@alias HtmlTag 'js'|'css'
+
+--- One webR cell, as the page's scripts receive it
+---@class QwebrCellData
+---@field id integer Position of the cell in the document, starting at 1
+---@field code string Cell code without the `#|` option lines
+---@field options QwebrCellOptions
+
+-----
+
+---- Setup variables for tracking number of code cells
+
+--- Define a counter variable
+---@type integer
 local qwebrCounter = 0
 
--- Initialize a table to store the CodeBlock elements
+--- Initialize a table to store the CodeBlock elements
+---@type QwebrCellData[]
 local qwebrCapturedCodeBlocks = {}
 
--- Initialize a table that contains the default cell-level options
-local qwebRDefaultCellOptions = {
-  ["context"] = "interactive",
-  ["warning"] = "true",
-  ["message"] = "true",
-  ["results"] = "markup",
-  ["output"] = "true",
-  ["comment"] = "",
-  ["label"] = "",
-  ["autorun"] = "",
-  ["read-only"] = "false",
-  ["classes"] = "",
-  ["dpi"] = 72,
-  ["fig-cap"] = "",
-  ["fig-width"] = 7,
-  ["fig-height"] = 5,
-  ["out-width"] = "700px",
-  ["out-height"] = "",
-  ["editor-max-height"] = ""
-}
+local utils = require("qwebr-utils")
 
-----
---- Process initialization
+--- Initialize a table that contains the default cell-level options
+--- Mutable: document metadata (webr.cell-options) overwrites entries in place.
+local qwebRDefaultCellOptions = utils.buildDefaultCellOptions(quarto.doc.is_format("revealjs"))
 
--- Check if variable missing or an empty string
-local function isVariableEmpty(s)
-  return s == nil or s == ''
-end
+-----
+---- Process initialization
 
--- Check if variable is present
-local function isVariablePopulated(s)
-  return not isVariableEmpty(s)
-end
+--- Write a file next to this filter
+---@param contents string
+---@param file_name string
+local function writeFile(contents, file_name)
+  -- Force resolve file name
+  file_name = quarto.utils.resolve_path(file_name) 
 
--- Copy the top level value and its direct children
--- Details: http://lua-users.org/wiki/CopyTable
-local function shallowcopy(original)
-  -- Determine if its a table
-  if type(original) == 'table' then
-    -- Copy the top level to remove references
-    local copy = {}
-    for key, value in pairs(original) do
-        copy[key] = value
-    end
-    -- Return the copy
-    return copy
-  else
-    -- If original is not a table, return it directly since it's already a copy
-    return original
-  end
-end
-
--- Custom method for cloning a table with a shallow copy.
-function table.clone(original)
-  return shallowcopy(original)
-end
-
-local function mergeCellOptions(localOptions)
-  -- Copy default options to the mergedOptions table
-  local mergedOptions = table.clone(qwebRDefaultCellOptions)
-
-  -- Override default options with local options
-  for key, value in pairs(localOptions) do
-    if type(value) == "string" then
-      value = value:gsub("[\"']", "")
-    end
-    mergedOptions[key] = value
-  end
-
-  -- Return the customized options
-  return mergedOptions
-end
-
--- Convert the communication channel meta option into a WebROptions.channelType option
-local function convertMetaChannelTypeToWebROption(input)
-  -- Create a table of conditions
-  local conditions = {
-    ["automatic"] = "ChannelType.Automatic",
-    [0] = "ChannelType.Automatic",
-    ["shared-array-buffer"] = "ChannelType.SharedArrayBuffer",
-    [1] = "ChannelType.SharedArrayBuffer",
-    ["service-worker"] = "ChannelType.ServiceWorker",
-    [2] = "ChannelType.ServiceWorker",
-    ["post-message"] = "ChannelType.PostMessage",
-    [3] = "ChannelType.PostMessage",
-  }
-  -- Subset the table to obtain the communication channel.
-  -- If the option isn't found, return automatic.
-  return conditions[input] or "ChannelType.Automatic"
-end
-
-
--- Parse the different webr options set in the YAML frontmatter, e.g.
---
--- ```yaml
--- ----
--- webr:
---   base-url: https://webr.r-wasm.org/[version]
---   service-worker-url: path/to/workers/{webr-serviceworker.js, webr-worker.js}
--- ----
--- ```
---
--- 
-function setWebRInitializationOptions(meta)
-
-  -- Let's explore the meta variable data! 
-  -- quarto.log.output(meta)
+  -- Open the file in write mode
+  local file = io.open(file_name, "w")
   
-  -- Retrieve the webr options from meta
-  local webr = meta.webr
-
-  -- Does this exist? If not, just return meta as we'll just use the defaults.
-  if isVariableEmpty(webr) then
-    return meta
+  -- Check if the file was opened successfully
+  if not file then
+    quarto.log.error("Unable to open file for writing at '" .. file_name .. "'")
+    return
   end
 
+  -- Write contents to the file
+  file:write(contents .. "\n")
+    
+  -- Close the file
+  file:close()
+end
+
+--- Read every entry of a `webr:` list option as a string
+---@param value table
+---@return string[]
+local function stringifyEach(value)
+  local strings = {}
+  for _, entry in pairs(value) do
+    strings[#strings + 1] = pandoc.utils.stringify(entry)
+  end
+  return strings
+end
+
+--- Each option of the `webr` key in the YAML frontmatter, e.g.
+---
+--- ```yaml
+--- ----
+--- webr:
+---   base-url: https://webr.r-wasm.org/[version]
+---   service-worker-url: path/to/workers/{webr-serviceworker.js, webr-worker.js}
+--- ----
+--- ```
+---
+--- with the function that applies it. Options are applied in this order, so
+--- `show-header-message` can switch on the startup message after
+--- `show-startup-message` is read.
+---@type { key: string, apply: fun(value: pandoc.MetaValue, webr: table) }[]
+local webrOptions = {
   -- Allow modification of code cells global defaults 
-  if isVariablePopulated(webr["cell-options"]) then
-    for index, value in pairs(webr["cell-options"]) do
-      qwebRDefaultCellOptions[index] = pandoc.utils.stringify(value)
-    end
-  end
+  { key = "cell-options",
+    ---@param value table
+    apply = function(value)
+      for index, option in pairs(value) do
+        qwebRDefaultCellOptions[index] = pandoc.utils.stringify(option)
+      end
+    end },
+  
+  -- The version number used to access the webr.mjs on the baseURL 
+  -- https://webr.r-wasm.org/v[version]/webr.mjs
+  -- Documentation:
+  -- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html#baseurl
+  { key = "version", apply = function(value)
+    baseVersionWebR = pandoc.utils.stringify(value)
+  end },
 
-
-  -- The base URL used for downloading R WebAssembly binaries 
+  -- The base URL used for downloading R WebAssembly binaries, which replaces
+  -- the versioned default.
   -- https://webr.r-wasm.org/[version]/webr.mjs
   -- Documentation:
   -- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html#baseurl
-  if isVariablePopulated(webr["base-url"]) then
-    baseUrl = pandoc.utils.stringify(webr["base-url"])
-  end
+  { key = "base-url", apply = function(value, webr)
+    customBaseUrl = pandoc.utils.stringify(value)
+    if utils.isVariablePopulated(webr["version"]) then
+      quarto.log.warning("Please do not specify both `base-url` and `version`. Using the `base-url` value to obtain webR.")
+    end 
+  end },
 
   -- The communication channel mode webR uses to connect R with the web browser 
   -- Default: "ChannelType.Automatic"
   -- Documentation:
   -- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html#channeltype
-  if isVariablePopulated(webr["channel-type"]) then
-    channelType = convertMetaChannelTypeToWebROption(pandoc.utils.stringify(webr["channel-type"]))
+  { key = "channel-type", apply = function(value)
+    channelType = utils.convertMetaChannelTypeToWebROption(pandoc.utils.stringify(value))
     
     -- Starting from webR v0.2.2, service workers are only deployed when explicitly requested.
     hasServiceWorkerFiles = (channelType == "ChannelType.ServiceWorker")
-  end
+  end },
 
   -- The base URL from where to load JavaScript worker scripts when loading webR
   -- with the ServiceWorker communication channel mode.
   -- Documentation:
   -- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html#serviceworkerurl
-  if isVariablePopulated(webr["service-worker-url"]) then
-    serviceWorkerUrl = pandoc.utils.stringify(webr["service-worker-url"])
-  end
+  { key = "service-worker-url", apply = function(value)
+    serviceWorkerUrl = pandoc.utils.stringify(value)
+  end },
 
   -- The WebAssembly user's home directory and initial working directory. Default: '/home/web_user'
   -- Documentation:
   -- https://docs.r-wasm.org/webr/latest/api/js/interfaces/WebR.WebROptions.html#homedir
-  if isVariablePopulated(webr['home-dir']) then
-    homeDir = pandoc.utils.stringify(webr["home-dir"])
-  end
+  { key = "home-dir", apply = function(value)
+    homeDir = pandoc.utils.stringify(value)
+  end },
 
   -- Display a startup message indicating the WebR state at the top of the document.
-  if isVariablePopulated(webr['show-startup-message']) then
-    showStartUpMessage = pandoc.utils.stringify(webr["show-startup-message"])
-  end
+  { key = "show-startup-message", apply = function(value)
+    showStartUpMessage = pandoc.utils.stringify(value)
+  end },
 
-  -- Display a startup message indicating the WebR state at the top of the document.
-  if isVariablePopulated(webr['show-header-message']) then
-    showHeaderMessage = pandoc.utils.stringify(webr["show-header-message"])
+  -- Display a header message, which needs the startup message.
+  { key = "show-header-message", apply = function(value)
+    showHeaderMessage = pandoc.utils.stringify(value)
     if showHeaderMessage == "true" then
       showStartUpMessage = "true"
     end
+  end },
+
+  -- Search these repositories for packages, ahead of the default one.
+  { key = "repos",
+    ---@param value table
+    apply = function(value)
+      rPackageRepoURLS = utils.quoteAndJoin(stringifyEach(value), defaultRepoURL)
+    end },
+
+  -- Attempt to install different packages, and decide whether to load them.
+  { key = "packages",
+    ---@param value table
+    ---@param webr table
+    apply = function(value, webr)
+      installRPackagesList = utils.quoteAndJoin(stringifyEach(value))
+
+      if utils.isVariablePopulated(webr["autoload-packages"]) then
+        autoloadRPackages = pandoc.utils.stringify(webr["autoload-packages"])
+      end
+    end },
+}
+
+--- Parse the different webr options set in the YAML frontmatter.
+---@param meta pandoc.Meta
+---@return pandoc.Meta
+local function setWebRInitializationOptions(meta)
+
+  -- Retrieve the webr options from meta. Without them, the defaults apply.
+  local webr = meta.webr
+  if type(webr) == "table" then
+    for _, option in ipairs(webrOptions) do
+      if utils.isVariablePopulated(webr[option.key]) then
+        option.apply(webr[option.key], webr)
+      end
+    end
   end
 
-  -- Attempt to install different packages.
-  if isVariablePopulated(webr["repos"]) then
-    -- Create a custom list
-    local repoURLList = {}
-
-    -- Iterate through each list item and enclose it in quotes
-    for _, repoURL in pairs(webr["repos"]) do
-      table.insert(repoURLList, "'" .. pandoc.utils.stringify(repoURL) .. "'")
-    end
-    
-    -- Add default repo URL
-    table.insert(repoURLList, defaultRepoURL)
-
-    -- Combine URLs
-    rPackageRepoURLS = table.concat(repoURLList, ", ")
-  end
-
-  -- Attempt to install different packages.
-  if isVariablePopulated(webr["packages"]) then
-    -- Create a custom list
-    local package_list = {}
-
-    -- Iterate through each list item and enclose it in quotes
-    for _, package_name in pairs(webr["packages"]) do
-      table.insert(package_list, "'" .. pandoc.utils.stringify(package_name) .. "'")
-    end
-
-    installRPackagesList = table.concat(package_list, ", ")
-
-    if isVariablePopulated(webr['autoload-packages']) then
-      autoloadRPackages = pandoc.utils.stringify(webr["autoload-packages"])
-    end
-
-  end
+  baseUrl = customBaseUrl or utils.buildBaseUrl(baseUrl, baseVersionWebR)
   
   return meta
 end
 
 
--- Obtain a template file
+--- Obtain the contents in a template file
+---@param template string
+---@return string
 local function readTemplateFile(template)
   -- Establish a hardcoded path to where the .html partial resides
   -- Note, this should be at the same level as the lua filter.
@@ -275,19 +272,15 @@ local function readTemplateFile(template)
 
   -- Let's hopefully read the template file... 
 
-  -- Open the template file
-  local file = io.open(path, "r")
-
-  -- Check if null pointer before grabbing content
-  if not file then        
-    error("\nWe were unable to read the template file `" .. template .. "` from the extension directory.\n\n" ..
+  -- Open the template file, and stop the render if that fails. Quarto's
+  -- error() only logs, and every caller needs the contents.
+  local file = assert(io.open(path, "r"),
+          "\nWe were unable to read the template file `" .. template .. "` from the extension directory.\n\n" ..
           "Double check that the extension is fully available by comparing the \n" ..
           "`_extensions/coatless/webr` directory with the main repository:\n" ..
           "https://github.com/coatless/quarto-webr/tree/main/_extensions/webr\n\n" ..
           "You may need to modify `.gitignore` to allow the extension files using:\n" ..
           "!_extensions/*/*/*\n")
-    return nil
-  end
 
   -- *a or *all reads the whole file
   local content = file:read "*a" 
@@ -299,33 +292,10 @@ local function readTemplateFile(template)
   return content
 end
 
-----
+-----
 
--- Define a function to replace keywords given by {{ WORD }}
--- Is there a better lua-approach?
-local function substitute_in_file(contents, substitutions)
-
-  -- Substitute values in the contents of the file
-  contents = contents:gsub("{{%s*(.-)%s*}}", substitutions)
-
-  -- Return the contents of the file with substitutions
-  return contents
-end
-
--- Define a function that escape control sequence
-local function escapeControlSequences(str)
-  -- Perform a global replacement on the control sequence character
-  return str:gsub("[\\%c]", function(c)
-    if c == "\\" then
-      -- Escape backslash
-      return "\\\\"
-    end
-  end)
-end
-
-----
-
--- Pass document-level data into the header to initialize the document.
+--- Pass document-level data into the header to initialize the document.
+---@return string
 local function initializationWebRDocumentSettings()
 
   -- Setup different WebR specific initialization variables
@@ -339,64 +309,49 @@ local function initializationWebRDocumentSettings()
     ["INSTALLRPACKAGESLIST"] = installRPackagesList,
     ["AUTOLOADRPACKAGES"] = autoloadRPackages,
     ["RPACKAGEREPOURLS"] = rPackageRepoURLS,
-    ["QWEBRCELLDETAILS"] = quarto.json.encode(qwebrCapturedCodeBlocks)
-    -- ["VERSION"] = baseVersionWebR
+    ["QWEBRCELLDETAILS"] = utils.escapeForInlineScript(quarto.json.encode(qwebrCapturedCodeBlocks))
   }
   
   -- Make sure we perform a copy
   local initializationTemplate = readTemplateFile("qwebr-document-settings.js")
 
   -- Make the necessary substitutions
-  local initializedWebRConfiguration = substitute_in_file(initializationTemplate, substitutions)
-
-  return initializedWebRConfiguration
+  return utils.substituteInFile(initializationTemplate, substitutions)
 end
 
-local function generateHTMLElement(tag)
-  -- Store a map containing opening and closing tabs
-  local tagMappings = {
-      js = { opening = "<script type=\"module\">\n", closing = "\n</script>" },
-      css = { opening = "<style type=\"text/css\">\n", closing = "\n</style>" }
-  }
+--- Opening and closing HTML tags for JS or CSS content
+---@type table<HtmlTag, { opening: string, closing: string }>
+local htmlTags = {
+  js = { opening = "<script type=\"module\">\n", closing = "\n</script>" },
+  css = { opening = "<style type=\"text/css\">\n", closing = "\n</style>" }
+}
 
-  -- Find the tag
-  local tagMapping = tagMappings[tag]
+---- Custom functions to include values into Quarto
+---- https://quarto.org/docs/extensions/lua-api.html#includes
 
-  -- If present, extract tag and return
-  if tagMapping then
-      return tagMapping.opening, tagMapping.closing
-  else
-      quarto.log.error("Invalid tag specified")
-  end
-end
-
--- Custom functions to include values into Quarto
--- https://quarto.org/docs/extensions/lua-api.html#includes
-
+---Place text content into an appropriate HTML element
+---for the content.
+---@param location IncludeLocation
+---@param text string
+---@param tag HtmlTag
 local function includeTextInHTMLTag(location, text, tag)
 
-  -- Obtain the HTML element opening and closing tag
-  local openingTag, closingTag = generateHTMLElement(tag)
-
-  -- Insert the file into the document using the correct opening and closing tags
-  quarto.doc.include_text(location, openingTag .. text .. closingTag)
+  -- Insert the text into the document using the correct opening and closing tags
+  local htmlTag = htmlTags[tag]
+  quarto.doc.include_text(location, htmlTag.opening .. text .. htmlTag.closing)
 
 end
 
+---Read information from a template file and place it into the appropriate HTML element
+---for the content.
+---@param location IncludeLocation
+---@param file string
+---@param tag HtmlTag
 local function includeFileInHTMLTag(location, file, tag)
-
-  -- Obtain the HTML element opening and closing tag
-  local openingTag, closingTag = generateHTMLElement(tag)
-
-  -- Retrieve the file contents
-  local fileContents = readTemplateFile(file)
-
-  -- Insert the file into the document using the correct opening and closing tags
-  quarto.doc.include_text(location, openingTag .. fileContents .. closingTag)
-
+  includeTextInHTMLTag(location, readTemplateFile(file), tag)
 end
 
--- Setup WebR's pre-requisites once per document.
+--- Setup WebR's pre-requisites once per document.
 local function ensureWebRSetup()
   
   -- If we've included the initialization, then bail.
@@ -411,7 +366,7 @@ local function ensureWebRSetup()
   -- Note: We're not able to use embed-resources due to the web assembly binary and the potential for additional service worker files.
   quarto.doc.include_text("in-header", [[
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/monaco-editor@0.47.0/min/vs/editor/editor.main.css" />
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" />
   ]])
 
   -- Insert the extension styling for defined elements
@@ -422,6 +377,9 @@ local function ensureWebRSetup()
 
   -- Insert JS routine to add document status header
   includeFileInHTMLTag("in-header", "qwebr-document-status.js", "js")
+
+  -- Insert the document history script
+  includeFileInHTMLTag("in-header", "qwebr-document-history.js", "js")
 
   -- Insert the extension element creation scripts
   includeFileInHTMLTag("in-header", "qwebr-cell-elements.js", "js")
@@ -438,97 +396,43 @@ local function ensureWebRSetup()
   -- Insert the monaco editor initialization
   quarto.doc.include_file("before-body", "qwebr-monaco-editor-init.html")
 
+  includeFileInHTMLTag("before-body", "qwebr-theme-switch.js", "js")
+
   -- Insert the extension styling for defined elements
   includeFileInHTMLTag("before-body", "qwebr-monaco-editor-element.js", "js")
 
   -- If the ChannelType requires service workers, register and copy them into the 
   -- output directory.
   if hasServiceWorkerFiles then 
-    -- Copy the two web workers into the directory
+    -- Dynamically create the webr worker and serviceworker, then register them
+    -- so Quarto copies them next to the document.
     -- https://quarto.org/docs/extensions/lua-api.html#dependencies
-    quarto.doc.add_html_dependency({
-      name = "webr-worker",
-      version = baseVersionWebR,
-      seviceworkers = {"webr-worker.js"}, -- Kept to avoid error text.
-      serviceworkers = {"webr-worker.js"}
-    })
+    for _, worker in ipairs({ "webr-worker", "webr-serviceworker" }) do
+      local workerFile = worker .. ".js"
+      writeFile("importScripts('" .. baseUrl .. workerFile .. "');", workerFile)
 
-    quarto.doc.add_html_dependency({
-      name = "webr-serviceworker",
-      version = baseVersionWebR,
-      seviceworkers = {"webr-serviceworker.js"}, -- Kept to avoid error text.
-      serviceworkers = {"webr-serviceworker.js"}
-    })
+      quarto.doc.add_html_dependency({
+        name = worker,
+        version = baseVersionWebR,
+        serviceworkers = { workerFile }
+      })
+    end
   end
 
 end
 
+---Design an HTML Element location in the document using the current cell ID. 
+---@param counter integer
+---@return string
 local function qwebrJSCellInsertionCode(counter)
   local insertionLocation = '<div id="qwebr-insertion-location-' .. counter ..'"></div>\n'
   local noscriptWarning = '<noscript>Please enable JavaScript to experience the dynamic code cell content on this page.</noscript>'
   return insertionLocation .. noscriptWarning
 end 
 
--- Remove lines with only whitespace until the first non-whitespace character is detected.
-local function removeEmptyLinesUntilContent(codeText)
-  -- Iterate through each line in the codeText table
-  for _, value in ipairs(codeText) do
-      -- Detect leading whitespace (newline, return character, or empty space)
-      local detectedWhitespace = string.match(value, "^%s*$")
-
-      -- Check if the detectedWhitespace is either an empty string or nil
-      -- This indicates whitespace was detected
-      if isVariableEmpty(detectedWhitespace) then
-          -- Delete empty space
-          table.remove(codeText, 1)
-      else
-          -- Stop the loop as we've now have content
-          break
-      end
-  end
-
-  -- Return the modified table
-  return codeText
-end
-
--- Extract Quarto code cell options from the block's text
-local function extractCodeBlockOptions(block)
-  
-  -- Access the text aspect of the code block
-  local code = block.text
-
-  -- Define two local tables:
-  --  the block's attributes
-  --  the block's code lines
-  local cellOptions = {}
-  local newCodeLines = {}
-
-  -- Iterate over each line in the code block 
-  for line in code:gmatch("([^\r\n]*)[\r\n]?") do
-    -- Check if the line starts with "#|" and extract the key-value pairing
-    -- e.g. #| key: value goes to cellOptions[key] -> value
-    local key, value = line:match("^#|%s*(.-):%s*(.-)%s*$")
-
-    -- If a special comment is found, then add the key-value pairing to the cellOptions table
-    if key and value then
-      cellOptions[key] = value
-    else
-      -- Otherwise, it's not a special comment, keep the code line
-      table.insert(newCodeLines, line)
-    end
-  end
-
-  -- Merge cell options with default options
-  cellOptions = mergeCellOptions(cellOptions)
-
-  -- Set the codeblock text to exclude the special comments.
-  cellCode = table.concat(newCodeLines, '\n')
-
-  -- Return the code alongside options
-  return cellCode, cellOptions
-end
-
--- Replace the code cell with a webR editor
+--- Replace the code cell with a webR-powered cell
+---@param el pandoc.CodeBlock
+---@return pandoc.Block
 local function enableWebRCodeCell(el)
       
   -- Let's see what's going on here:
@@ -537,9 +441,8 @@ local function enableWebRCodeCell(el)
   -- Should display the following elements:
   -- https://pandoc.org/lua-filters.html#type-codeblock
   
-  -- Verify the element has attributes and the document type is HTML
-  -- not sure if this will work with an epub (may need html:js)
-  if not (el.attr and (quarto.doc.is_format("html") or quarto.doc.is_format("markdown"))) then
+  -- Verify the element has attributes and the document can run webR cells
+  if not (el.attr and utils.isWebRFormat(quarto.doc.is_format)) then
     return el
   end
 
@@ -568,12 +471,8 @@ local function enableWebRCodeCell(el)
   -- unique code cells
   qwebrCounter = qwebrCounter + 1
 
-  -- Local code cell storage
-  local cellOptions = {}
-  local cellCode = ''
-
   -- Convert webr-specific option commands into attributes
-  cellCode, cellOptions = extractCodeBlockOptions(el)
+  local cellCode, cellOptions = utils.extractCodeBlockOptions(el, qwebRDefaultCellOptions)
 
   -- Ensure we have a label representation
   if cellOptions["label"] == '' then
@@ -588,23 +487,22 @@ local function enableWebRCodeCell(el)
     end
   end
 
-  -- Remove space left between options and code contents
-  cellCode = removeEmptyLinesUntilContent(cellCode)
-
-  -- Create a new table for the CodeBlock
-  local codeBlockData = {
+  -- Store the cell in the global table, with the codeblock text excluding
+  -- the special comments.
+  table.insert(qwebrCapturedCodeBlocks, {
     id = qwebrCounter,
-    code = cellCode,
+    code = table.concat(cellCode, '\n'),
     options = cellOptions
-  }
+  })
 
-  -- Store the CodeDiv in the global table
-  table.insert(qwebrCapturedCodeBlocks, codeBlockData)
-
-  -- Return an insertion point inside the document
-  return pandoc.RawInline('html', qwebrJSCellInsertionCode(qwebrCounter))
+  -- Return an insertion point inside the document. Plain is what pandoc
+  -- would wrap a bare RawInline in; a RawBlock changes dashboard layout.
+  return pandoc.Plain({ pandoc.RawInline('html', qwebrJSCellInsertionCode(qwebrCounter)) })
 end
 
+---Add webR setup into the Quarto document if cell is detected
+---@param doc pandoc.Pandoc
+---@return pandoc.Pandoc
 local function stitchDocument(doc)
 
   -- Do not attach webR as the page lacks any active webR cells
